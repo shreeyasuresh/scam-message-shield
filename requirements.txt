@@ -3,6 +3,5 @@ scikit-learn>=1.3
 pandas
 joblib
 tldextract
-supabase
 anthropic            # optional: only for the LLM explainer
 # openai-whisper     # optional: only for audio call checking (also needs ffmpeg)

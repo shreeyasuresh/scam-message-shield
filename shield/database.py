@@ -1,73 +1,171 @@
-"""Supabase access helpers for authentication, audit logs, and scan history."""
+"""CSV-backed local storage for user accounts, scans, and activity logs."""
 
-import logging
+import csv
+import hashlib
+import hmac
 import os
+import re
+import threading
 from datetime import datetime, timezone
 
-import streamlit as st
 
+DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+USERS_PATH = os.path.join(DATA_DIR, "users.csv")
+SCAN_HISTORY_PATH = os.path.join(DATA_DIR, "scan_history.csv")
+ACTIVITY_LOGS_PATH = os.path.join(DATA_DIR, "activity_logs.csv")
 
-LOGGER = logging.getLogger(__name__)
+USER_FIELDS = ("name", "email", "phone", "password_hash", "created_at")
+SCAN_FIELDS = (
+    "timestamp",
+    "user_email",
+    "channel",
+    "input_text",
+    "verdict",
+    "risk_score",
+    "disclaimers_shown",
+    "language",
+)
+ACTIVITY_FIELDS = ("timestamp", "user_email", "event_type", "details")
 
-
-def _setting(name):
-    try:
-        value = st.secrets.get(name)
-    except Exception:
-        value = None
-    return value or os.getenv(name)
-
-
-def get_supabase_client():
-    """Create a server-side client without caching user auth state between sessions."""
-    url = _setting("SUPABASE_URL")
-    key = _setting("SUPABASE_KEY")
-    if not url or not key:
-        raise RuntimeError("Supabase is not configured. Set SUPABASE_URL and SUPABASE_KEY.")
-
-    from supabase import create_client
-
-    return create_client(url, key)
+DUPLICATE_USER_MESSAGE = (
+    "This Email ID or Mobile Number is already registered. "
+    "Duplicate accounts are not allowed."
+)
+_CSV_LOCK = threading.RLock()
 
 
 def _now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _fetch_all_rows(client, table_name):
-    rows = []
-    offset = 0
-    page_size = 1000
-    while True:
-        page = (
-            client.table(table_name)
-            .select("*")
-            .order("created_at", desc=True)
-            .range(offset, offset + page_size - 1)
-            .execute()
-            .data
-            or []
-        )
-        rows.extend(page)
-        if len(page) < page_size:
-            return rows
-        offset += page_size
+def init_db():
+    """Create the local data directory and initialize CSV headers."""
+    with _CSV_LOCK:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        for path, fields in (
+            (USERS_PATH, USER_FIELDS),
+            (SCAN_HISTORY_PATH, SCAN_FIELDS),
+            (ACTIVITY_LOGS_PATH, ACTIVITY_FIELDS),
+        ):
+            if not os.path.exists(path) or os.path.getsize(path) == 0:
+                with open(path, "w", encoding="utf-8", newline="") as csv_file:
+                    csv.DictWriter(csv_file, fieldnames=fields).writeheader()
+
+
+def _read_rows(path):
+    with _CSV_LOCK:
+        init_db()
+        with open(path, "r", encoding="utf-8", newline="") as csv_file:
+            return list(csv.DictReader(csv_file))
+
+
+def _append_row(path, fields, row):
+    with _CSV_LOCK:
+        init_db()
+        with open(path, "a", encoding="utf-8", newline="") as csv_file:
+            csv.DictWriter(csv_file, fieldnames=fields).writerow(row)
+
+
+def _public_user(row):
+    return {
+        "name": row["name"],
+        "email": row["email"],
+        "phone": row["phone"],
+        "created_at": row["created_at"],
+        "is_verified": True,
+    }
+
+
+def _password_hash(password, salt=None):
+    if salt is None:
+        salt = os.urandom(16).hex()
+    digest = hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
+    return f"{salt}${digest}"
+
+
+def register_user(name, email, phone, password):
+    email = (email or "").strip().lower()
+    phone = re.sub(r"\D", "", phone or "")[-10:]
+    name = (name or "").strip()
+    password = password or ""
+
+    if not name or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        return False, "Enter your full name and a valid Email ID."
+    if len(phone) != 10:
+        return False, "Enter a valid 10-digit mobile number."
+    if len(password) < 6:
+        return False, "Password must be at least 6 characters long."
+
+    row = {
+        "name": name,
+        "email": email,
+        "phone": phone,
+        "password_hash": _password_hash(password),
+        "created_at": _now(),
+    }
+    with _CSV_LOCK:
+        for existing in _read_rows(USERS_PATH):
+            if (
+                existing.get("email", "").strip().lower() == email
+                or existing.get("phone", "") == phone
+            ):
+                log_activity(email, "duplicate_account_blocked", DUPLICATE_USER_MESSAGE)
+                return False, DUPLICATE_USER_MESSAGE
+        _append_row(USERS_PATH, USER_FIELDS, row)
+    return True, _public_user(row)
+
+
+def authenticate_user(email, password):
+    email = (email or "").strip().lower()
+    for row in _read_rows(USERS_PATH):
+        if row.get("email", "").strip().lower() == email:
+            stored_hash = row.get("password_hash", "")
+            salt, separator, expected_digest = stored_hash.partition("$")
+            actual_digest = _password_hash(password or "", salt).partition("$")[2]
+            if separator and hmac.compare_digest(actual_digest, expected_digest):
+                return True, _public_user(row)
+    return False, "Invalid Email ID or Password."
+
+
+def user_exists(email):
+    normalized_email = (email or "").strip().lower()
+    return any(
+        row.get("email", "").strip().lower() == normalized_email
+        for row in _read_rows(USERS_PATH)
+    )
+
+
+def update_user_name(email, new_name):
+    email = (email or "").strip().lower()
+    new_name = (new_name or "").strip()
+    if not new_name:
+        return False
+
+    with _CSV_LOCK:
+        rows = _read_rows(USERS_PATH)
+        for row in rows:
+            if row.get("email", "").strip().lower() == email:
+                row["name"] = new_name
+                with open(USERS_PATH, "w", encoding="utf-8", newline="") as csv_file:
+                    writer = csv.DictWriter(csv_file, fieldnames=USER_FIELDS)
+                    writer.writeheader()
+                    writer.writerows(rows)
+                return True
+    return False
 
 
 def log_activity(user_email, event_type, details=""):
-    try:
-        get_supabase_client().table("user_activity_logs").insert(
-            {
-                "user_email": user_email or "unknown",
-                "event_type": event_type,
-                "details": details,
-                "created_at": _now(),
-            }
-        ).execute()
-        return True
-    except Exception:
-        LOGGER.exception("Unable to write the %s activity log to Supabase", event_type)
-        return False
+    _append_row(
+        ACTIVITY_LOGS_PATH,
+        ACTIVITY_FIELDS,
+        {
+            "timestamp": _now(),
+            "user_email": user_email or "unknown",
+            "event_type": event_type,
+            "details": details,
+        },
+    )
+    return True
 
 
 def log_scan(
@@ -79,26 +177,22 @@ def log_scan(
     disclaimers_shown,
     language,
 ):
-    # Message bodies can contain OTPs, phone numbers, and financial details.
-    # Keep only a length marker in the cloud audit table.
-    safe_input_marker = f"[redacted; {len(input_text or '')} characters]"
-    try:
-        get_supabase_client().table("scan_history").insert(
-            {
-                "user_email": user_email or "unknown",
-                "channel": channel,
-                "input_text": safe_input_marker,
-                "verdict": verdict,
-                "risk_score": int(risk_score),
-                "disclaimers_shown": disclaimers_shown,
-                "language": language,
-                "created_at": _now(),
-            }
-        ).execute()
-    except Exception:
-        LOGGER.exception("Unable to write scan history to Supabase")
-        return False
-
+    if isinstance(disclaimers_shown, (list, tuple, set)):
+        disclaimers_shown = "; ".join(str(item) for item in disclaimers_shown)
+    _append_row(
+        SCAN_HISTORY_PATH,
+        SCAN_FIELDS,
+        {
+            "timestamp": _now(),
+            "user_email": user_email or "unknown",
+            "channel": channel,
+            "input_text": input_text or "",
+            "verdict": verdict,
+            "risk_score": int(risk_score),
+            "disclaimers_shown": disclaimers_shown or "",
+            "language": language,
+        },
+    )
     log_activity(
         user_email,
         "scan_checked",
@@ -107,79 +201,30 @@ def log_scan(
     return True
 
 
-def get_user_dashboard_data(user_email):
-    try:
-        client = get_supabase_client()
-        total_scans = (
-            client.table("scan_history")
-            .select("id", count="exact", head=True)
-            .eq("user_email", user_email)
-            .execute()
-            .count
-            or 0
-        )
-        scams_flagged = (
-            client.table("scan_history")
-            .select("id", count="exact", head=True)
-            .eq("user_email", user_email)
-            .eq("verdict", "scam")
-            .execute()
-            .count
-            or 0
-        )
-        total_logins = (
-            client.table("user_activity_logs")
-            .select("id", count="exact", head=True)
-            .eq("user_email", user_email)
-            .in_("event_type", ["login_success", "developer_login"])
-            .execute()
-            .count
-            or 0
-        )
-        scans = (
-            client.table("scan_history")
-            .select("*")
-            .eq("user_email", user_email)
-            .order("created_at", desc=True)
-            .limit(5)
-            .execute()
-            .data
-        )
-        activities = (
-            client.table("user_activity_logs")
-            .select("*")
-            .eq("user_email", user_email)
-            .order("created_at", desc=True)
-            .limit(5)
-            .execute()
-            .data
-        )
-        return {
-            "scans": scans or [],
-            "activities": activities or [],
-            "total_scans": total_scans,
-            "scams_flagged": scams_flagged,
-            "total_logins": total_logins,
-            "error": None,
-        }
-    except Exception as error:
-        LOGGER.exception("Unable to load the user dashboard from Supabase")
-        return {
-            "scans": [],
-            "activities": [],
-            "total_scans": 0,
-            "scams_flagged": 0,
-            "total_logins": 0,
-            "error": str(error),
-        }
+def get_user_stats(email):
+    normalized_email = (email or "").strip().lower()
+    scans = [
+        row
+        for row in _read_rows(SCAN_HISTORY_PATH)
+        if row.get("user_email", "").strip().lower() == normalized_email
+    ]
+    recent_scans = sorted(
+        scans,
+        key=lambda row: row.get("timestamp", ""),
+        reverse=True,
+    )[:3]
+    return {
+        "total_scans": len(scans),
+        "scams_flagged": sum(
+            row.get("verdict", "").strip().lower() == "scam" for row in scans
+        ),
+        "scans": recent_scans,
+    }
 
 
-def get_all_admin_data():
-    try:
-        client = get_supabase_client()
-        scans = _fetch_all_rows(client, "scan_history")
-        activities = _fetch_all_rows(client, "user_activity_logs")
-        return {"scans": scans, "activities": activities, "error": None}
-    except Exception as error:
-        LOGGER.exception("Unable to load administrator data from Supabase")
-        return {"scans": [], "activities": [], "error": str(error)}
+def get_all_csv_data():
+    return {
+        "users": _read_rows(USERS_PATH),
+        "scans": _read_rows(SCAN_HISTORY_PATH),
+        "activities": _read_rows(ACTIVITY_LOGS_PATH),
+    }

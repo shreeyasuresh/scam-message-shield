@@ -8,7 +8,6 @@ import secrets
 import subprocess
 import sys
 import tempfile
-import uuid
 from pathlib import Path
 
 import pandas as pd
@@ -17,11 +16,15 @@ import streamlit as st
 from shield import calls
 from shield.classifier import MODEL_PATH
 from shield.database import (
-    get_all_admin_data,
-    get_supabase_client,
-    get_user_dashboard_data,
+    authenticate_user,
+    get_all_csv_data,
+    get_user_stats,
+    init_db,
     log_activity,
     log_scan,
+    register_user,
+    update_user_name,
+    user_exists,
 )
 from shield.explainer import explain
 from shield.scoring import VERDICT_LABEL, analyze
@@ -30,13 +33,11 @@ st.set_page_config(page_title="Scam Message Shield", page_icon="🛡️", layout
 
 st.session_state.setdefault("current_user", None)
 st.session_state.setdefault("user_role", None)
-st.session_state.setdefault("auth_step", "auth")
-st.session_state.setdefault("pending_email", "")
-st.session_state.setdefault("pending_phone", "")
-st.session_state.setdefault("pending_name", "")
-st.session_state.setdefault("session_disclaimer", False)
+st.session_state.setdefault("show_dev_login", False)
 st.session_state.setdefault("debug_output", False)
 st.session_state.setdefault("last-analysis", None)
+
+init_db()
 
 
 def _secret(name, default=None):
@@ -47,45 +48,57 @@ def _secret(name, default=None):
     return value or os.getenv(name, default)
 
 
-def _value(obj, name, default=None):
-    if isinstance(obj, dict):
-        return obj.get(name, default)
-    return getattr(obj, name, default)
+if (
+    st.session_state.get("user_role") == "developer"
+    and (
+        not st.session_state.get("current_user")
+        or st.session_state["current_user"].get("id") != "developer"
+        or st.session_state["current_user"].get("email")
+        != str(_secret("DEV_ID", "dev_shreeya"))
+    )
+):
+    st.session_state["current_user"] = None
+    st.session_state["user_role"] = None
+elif (
+    st.session_state.get("user_role") == "user"
+    and (
+        not st.session_state.get("current_user")
+        or not user_exists(st.session_state["current_user"].get("email", ""))
+    )
+):
+    st.session_state["current_user"] = None
+    st.session_state["user_role"] = None
 
 
-def _user_from_auth(user, session=None):
-    metadata = _value(user, "user_metadata", {}) or {}
-    return {
-        "id": _value(user, "id"),
-        "email": _value(user, "email", ""),
-        "name": metadata.get("full_name") or metadata.get("name") or "",
-        "phone": metadata.get("phone") or "",
-        "is_verified": bool(
-            _value(user, "email_confirmed_at") or _value(user, "confirmed_at")
-        ),
-        "user_metadata": metadata,
-        "access_token": _value(session, "access_token"),
-        "refresh_token": _value(session, "refresh_token"),
-    }
-
-
-def _set_authenticated_user(user, role, access_token=None, refresh_token=None):
-    user = dict(user)
-    access_token = access_token or user.pop("access_token", None)
-    refresh_token = refresh_token or user.pop("refresh_token", None)
-    st.session_state["current_user"] = user
+def _set_authenticated_user(user, role):
+    st.session_state["current_user"] = dict(user)
     st.session_state["user_role"] = role
-    st.session_state["supabase_access_token"] = access_token
-    st.session_state["supabase_refresh_token"] = refresh_token
+    st.session_state["show_dev_login"] = False
 
 
-def _authenticated_supabase_client():
-    client = get_supabase_client()
-    access_token = st.session_state.get("supabase_access_token")
-    refresh_token = st.session_state.get("supabase_refresh_token")
-    if access_token and refresh_token:
-        client.auth.set_session(access_token, refresh_token)
-    return client
+def _render_role_controls_css():
+    if st.session_state.get("user_role") == "developer":
+        toolbar_css = """
+          header[data-testid="stHeader"], [data-testid="stToolbar"] {
+            display: flex !important; visibility: visible !important;
+          }
+          .block-container { padding-top: 4.2rem !important; }
+        """
+    else:
+        toolbar_css = """
+          #MainMenu, header[data-testid="stHeader"], [data-testid="stToolbar"],
+          [data-testid="stDecoration"], .stDeployButton {
+            display: none !important; visibility: hidden !important;
+          }
+        """
+    st.markdown(
+        f"<style>{toolbar_css}[data-testid='InputInstructions'] "
+        "{display:none!important;visibility:hidden!important;}</style>",
+        unsafe_allow_html=True,
+    )
+
+
+_render_role_controls_css()
 
 
 def _render_footer():
@@ -151,6 +164,47 @@ def _render_password_autocomplete():
 
 
 def _render_auth_landing():
+    st.markdown(
+        """
+        <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@1,800&family=Poppins:wght@400;500;600;700&display=swap" rel="stylesheet">
+        <style>
+          .block-container { max-width: 1100px !important; padding-top: 2rem !important; }
+          body, .stApp, button, input, textarea {
+            font-family: 'Poppins', sans-serif !important;
+          }
+          .login-hero { padding: 32px 12px; text-align: center; }
+          .login-hero .hero-sticker {
+            width: 120px; height: 120px; margin: 0 auto 12px;
+            filter: drop-shadow(0 0 20px #38BDF899);
+          }
+          .login-hero .hero-title {
+            margin: 0; font: italic 800 clamp(2.2rem, 5vw, 3.2rem)/1.1 'Playfair Display', serif;
+            background: linear-gradient(90deg, #38BDF8, #A78BFA, #F472B6);
+            -webkit-background-clip: text; background-clip: text;
+            -webkit-text-fill-color: transparent; color: transparent;
+          }
+          .login-hero .hero-tagline { color: #B5C1D3; font-size: 1.05rem; }
+          .st-key-auth-card {
+            margin: 8px auto 24px; padding: 32px 28px;
+            border: 1px solid rgba(167, 139, 250, .35); border-radius: 24px;
+            background: rgba(19, 26, 42, .92);
+            box-shadow: 0 16px 48px rgba(0, 0, 0, .6), 0 0 28px #38BDF822;
+          }
+          .st-key-toggle-dev-login button {
+            min-width: 38px; min-height: 38px; padding: 0;
+            border: 1px solid #A78BFA44; background: transparent;
+            color: #A7B3C5; opacity: .7;
+          }
+          .st-key-toggle-dev-login button:hover { opacity: 1; }
+          @media (max-width: 700px) {
+            .login-hero { padding: 10px 0; }
+            .login-hero .hero-sticker { width: 88px; height: 88px; }
+            .st-key-auth-card { padding: 22px 18px; }
+          }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
     left, right = st.columns([1.1, 1], gap="large")
     with left:
         st.markdown(
@@ -169,11 +223,6 @@ def _render_auth_landing():
               </svg>
               <h1 class="hero-title">Scam Message Shield</h1>
               <p class="hero-tagline">Paste. Check. Stay Safe.</p>
-              <div class="feature-pills">
-                <span class="feature-pill">🛡️ AI SMS, Link &amp; Call Fraud Detection</span>
-                <span class="feature-pill">🌐 English • हिन्दी • ಕನ್ನಡ</span>
-                <span class="feature-pill">🔒 Verified Access &amp; Cloud Audit Log</span>
-              </div>
             </section>
             """,
             unsafe_allow_html=True,
@@ -181,234 +230,110 @@ def _render_auth_landing():
 
     with right:
         with st.container(border=True, key="auth-card"):
-            if st.session_state.get("auth_step") == "verify":
-                st.subheader("📩 Verify Your Email ID")
-                st.write(
-                    f"A verification code was sent to **{st.session_state['pending_email']}**. "
-                    "Enter the code from your inbox to continue."
+            login_tab, signup_tab = st.tabs(["🔑 Log In", "✨ Create Account"])
+            with login_tab:
+                with st.form("user-login-form", clear_on_submit=False):
+                    email = st.text_input("Email ID", key="login-email")
+                    password = st.text_input(
+                        "Password",
+                        type="password",
+                        key="login-password",
+                    )
+                    login_submitted = st.form_submit_button("🔑 Log In", type="primary")
+                if login_submitted:
+                    normalized_email = email.strip().lower()
+                    success, user = authenticate_user(normalized_email, password)
+                    if success:
+                        log_activity(normalized_email, "login_success")
+                        _set_authenticated_user(user, "user")
+                        st.rerun()
+                    else:
+                        log_activity(normalized_email, "login_failed")
+                        st.error(user)
+
+            with signup_tab:
+                with st.form("create-account-form", clear_on_submit=False):
+                    full_name = st.text_input("Full Name", key="signup-name")
+                    signup_email = st.text_input("Email ID", key="signup-email")
+                    phone = st.text_input("Mobile Number", key="signup-phone")
+                    signup_password = st.text_input(
+                        "Password (minimum 6 characters)",
+                        type="password",
+                        key="signup-password",
+                    )
+                    signup_submitted = st.form_submit_button(
+                        "✨ Create Account",
+                        type="primary",
+                    )
+                if signup_submitted:
+                    normalized_email = signup_email.strip().lower()
+                    log_activity(normalized_email, "signup_attempt")
+                    success, result = register_user(
+                        full_name,
+                        normalized_email,
+                        phone,
+                        signup_password,
+                    )
+                    if success:
+                        log_activity(normalized_email, "signup_success")
+                        _set_authenticated_user(result, "user")
+                        st.rerun()
+                    else:
+                        st.error(result)
+
+            _, gear_column = st.columns([8, 1])
+            if gear_column.button(
+                "⚙️",
+                key="toggle-dev-login",
+                help="Developer login",
+            ):
+                st.session_state["show_dev_login"] = not st.session_state.get(
+                    "show_dev_login", False
                 )
-                with st.form("verify-email-form", clear_on_submit=False):
-                    otp = st.text_input("Verification code", max_chars=8, key="verification-otp")
-                    verify_submitted = st.form_submit_button("✅ Verify Email ID", type="primary")
-                if verify_submitted:
-                    try:
-                        client = get_supabase_client()
-                        response = client.auth.verify_otp(
+            if st.session_state.get("show_dev_login"):
+                with st.form("developer-login-form", clear_on_submit=False):
+                    developer_id = st.text_input("Developer ID", key="developer-id")
+                    developer_password = st.text_input(
+                        "Password",
+                        type="password",
+                        key="developer-password",
+                    )
+                    developer_submitted = st.form_submit_button(
+                        "Log In",
+                        type="primary",
+                    )
+                if developer_submitted:
+                    expected_id = str(_secret("DEV_ID", "dev_shreeya"))
+                    expected_password = str(_secret("DEV_PASS", "DevShield@2026"))
+                    if (
+                        secrets.compare_digest(developer_id.strip(), expected_id)
+                        and secrets.compare_digest(developer_password, expected_password)
+                    ):
+                        log_activity(expected_id, "developer_login")
+                        _set_authenticated_user(
                             {
-                                "email": st.session_state["pending_email"],
-                                "token": otp.strip(),
-                                "type": "email",
-                            }
+                                "id": "developer",
+                                "email": expected_id,
+                                "name": "Developer",
+                                "phone": "",
+                                "is_verified": True,
+                            },
+                            "developer",
                         )
-                        user = _value(response, "user")
-                        auth_session = _value(response, "session")
-                        if not user or not auth_session:
-                            st.error("The code was rejected or email verification is not complete.")
-                        else:
-                            user_data = _user_from_auth(user, auth_session)
-                            user_data["phone"] = st.session_state.get("pending_phone", "")
-                            user_data["name"] = (
-                                st.session_state.get("pending_name") or user_data["name"]
-                            )
-                            log_activity(user_data["email"], "email_verified")
-                            _set_authenticated_user(user_data, "user")
-                            st.session_state["auth_step"] = "auth"
-                            st.rerun()
-                    except Exception as error:
-                        st.error(f"Email verification failed: {error}")
-                if st.button("🔄 Resend Verification Code", key="resend-signup-otp"):
-                    try:
-                        get_supabase_client().auth.resend(
-                            {
-                                "type": "signup",
-                                "email": st.session_state["pending_email"],
-                            }
+                        st.rerun()
+                    else:
+                        log_activity(
+                            expected_id,
+                            "login_failed",
+                            "Developer login rejected",
                         )
-                        st.success("A new verification code was sent.")
-                    except Exception as error:
-                        st.error(f"Could not resend the verification code: {error}")
-            else:
-                login_tab, signup_tab, developer_tab = st.tabs(
-                    ["🔑 User Log In", "✨ Create Account", "🛠️ Developer"]
-                )
-                with login_tab:
-                    with st.form("user-login-form", clear_on_submit=False):
-                        email = st.text_input("Email ID", key="login-email")
-                        password = st.text_input(
-                            "Password",
-                            type="password",
-                            key="login-password",
-                        )
-                        login_submitted = st.form_submit_button("🔑 User Log In", type="primary")
-                    if login_submitted:
-                        normalized_email = email.strip().lower()
-                        try:
-                            response = get_supabase_client().auth.sign_in_with_password(
-                                {"email": normalized_email, "password": password}
-                            )
-                            user = _value(response, "user")
-                            auth_session = _value(response, "session")
-                            if not user or not auth_session:
-                                log_activity(normalized_email, "login_failed")
-                                st.error("Email ID or password is incorrect.")
-                            elif not (
-                                _value(user, "email_confirmed_at")
-                                or _value(user, "confirmed_at")
-                            ):
-                                log_activity(normalized_email, "login_failed", "Email not verified")
-                                st.warning("Verify your email address before logging in.")
-                            else:
-                                user_data = _user_from_auth(user, auth_session)
-                                prior_session_id = (
-                                    user_data["user_metadata"].get("active_session_id")
-                                )
-                                new_session_id = uuid.uuid4().hex
-                                if prior_session_id:
-                                    log_activity(
-                                        normalized_email,
-                                        "multi_session_disclaimer",
-                                        "A new login superseded the previous active session.",
-                                    )
-                                    st.session_state["session_disclaimer"] = True
-                                metadata = dict(user_data["user_metadata"])
-                                metadata["active_session_id"] = new_session_id
-                                client = get_supabase_client()
-                                client.auth.set_session(
-                                    user_data["access_token"],
-                                    user_data["refresh_token"],
-                                )
-                                client.auth.update_user({"data": metadata})
-                                log_activity(normalized_email, "login_success")
-                                _set_authenticated_user(user_data, "user")
-                                st.rerun()
-                        except Exception as error:
-                            log_activity(normalized_email, "login_failed", str(error)[:200])
-                            st.error(f"Could not log in: {error}")
+                        st.error("Developer ID or password is incorrect.")
 
-                with signup_tab:
-                    with st.form("create-account-form", clear_on_submit=False):
-                        full_name = st.text_input("Full Name", key="signup-name")
-                        signup_email = st.text_input("Email ID", key="signup-email")
-                        phone = st.text_input("Mobile Number", key="signup-phone")
-                        signup_password = st.text_input(
-                            "Password (minimum 6 characters)",
-                            type="password",
-                            key="signup-password",
-                        )
-                        signup_submitted = st.form_submit_button(
-                            "✨ Create Account",
-                            type="primary",
-                        )
-                    if signup_submitted:
-                        normalized_email = signup_email.strip().lower()
-                        log_activity(normalized_email, "signup_attempt")
-                        if (
-                            not full_name.strip()
-                            or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", normalized_email)
-                            or len(signup_password) < 6
-                        ):
-                            st.error("Enter your name, a valid email address, and a password of at least 6 characters.")
-                        else:
-                            try:
-                                response = get_supabase_client().auth.sign_up(
-                                    {
-                                        "email": normalized_email,
-                                        "password": signup_password,
-                                        "options": {
-                                            "data": {
-                                                "full_name": full_name.strip(),
-                                                "phone": phone.strip(),
-                                            }
-                                        },
-                                    }
-                                )
-                                user = _value(response, "user")
-                                identities = _value(user, "identities")
-                                if user and identities is not None and len(identities) == 0:
-                                    log_activity(
-                                        normalized_email,
-                                        "duplicate_account_disclaimer",
-                                        phone.strip(),
-                                    )
-                                    st.error(
-                                        "⚠️ Duplicate Account Disclaimer: This Email ID is already registered "
-                                        "(even with a different mobile number). Please use User Log In."
-                                    )
-                                elif not user:
-                                    st.error("Account creation did not return a user. Please try again.")
-                                else:
-                                    log_activity(normalized_email, "signup_success")
-                                    st.session_state["auth_step"] = "verify"
-                                    st.session_state["pending_email"] = normalized_email
-                                    st.session_state["pending_phone"] = phone.strip()
-                                    st.session_state["pending_name"] = full_name.strip()
-                                    st.rerun()
-                            except Exception as error:
-                                error_text = str(error)
-                                if any(
-                                    marker in error_text.lower()
-                                    for marker in ("already registered", "already exists", "duplicate")
-                                ):
-                                    log_activity(
-                                        normalized_email,
-                                        "duplicate_account_disclaimer",
-                                        phone.strip(),
-                                    )
-                                    st.error(
-                                        "⚠️ Duplicate Account Disclaimer: This Email ID is already registered "
-                                        "(even with a different mobile number). Please use User Log In."
-                                    )
-                                else:
-                                    st.error(f"Could not create account: {error}")
-
-                with developer_tab:
-                    with st.form("developer-login-form", clear_on_submit=False):
-                        developer_email = st.text_input("Developer Email", key="developer-email")
-                        developer_password = st.text_input(
-                            "Developer Password",
-                            type="password",
-                            key="developer-password",
-                        )
-                        developer_submitted = st.form_submit_button(
-                            "🛠️ Developer Log In",
-                            type="primary",
-                        )
-                    if developer_submitted:
-                        expected_email = _secret("DEV_EMAIL", "admin@scamshield.dev")
-                        expected_password = _secret("DEV_PASSWORD", "DevShield@2026")
-                        if (
-                            secrets.compare_digest(
-                                developer_email.strip().lower(),
-                                str(expected_email).strip().lower(),
-                            )
-                            and secrets.compare_digest(developer_password, str(expected_password))
-                        ):
-                            log_activity(developer_email.strip().lower(), "developer_login")
-                            _set_authenticated_user(
-                                {
-                                    "id": "developer",
-                                    "email": developer_email.strip().lower(),
-                                    "name": "Developer",
-                                    "phone": "",
-                                    "is_verified": True,
-                                    "user_metadata": {},
-                                },
-                                "developer",
-                            )
-                            st.rerun()
-                        else:
-                            log_activity(
-                                developer_email.strip().lower(),
-                                "login_failed",
-                                "Developer login rejected",
-                            )
-                            st.error("Developer email or password is incorrect.")
-
-                st.caption(
-                    "Your account is protected by email verification. Scam detections are informational "
-                    "and can be wrong; verify important requests through official channels."
-                )
-                _render_password_autocomplete()
+            st.caption(
+                "Scam detections are informational and can be wrong. "
+                "Verify important requests through official channels."
+            )
+            _render_password_autocomplete()
 
     _render_footer()
     st.stop()
@@ -949,10 +874,10 @@ def _action_component(speech_text, warning_text, lang, t):
                 speak();
               }} else {{
                 const onVoicesChanged = () => {{
-                  synth.removeEventListener("voiceschanged", onVoicesChanged);
+                  synth.onvoiceschanged = null;
                   speak();
                 }};
-                synth.addEventListener("voiceschanged", onVoicesChanged);
+                synth.onvoiceschanged = onVoicesChanged;
                 window.setTimeout(speak, 1200);
               }}
             }})();
@@ -1075,6 +1000,8 @@ if st.session_state.get("current_user"):
         )
 lang = LANGS[language_name]
 t = UI[lang]
+is_developer = st.session_state.get("user_role") == "developer"
+top_padding = "4.2rem" if is_developer else "1.5rem"
 
 st.markdown(
     f"""
@@ -1087,7 +1014,7 @@ st.markdown(
         --line: rgba(148, 163, 184, .18);
         --coral: #FF4B6E;
       }}
-      .block-container {{ padding-top: 4.2rem !important; max-width: 1100px !important; }}
+      .block-container {{ padding-top: {top_padding} !important; max-width: 1100px !important; }}
       a.header-anchor {{ display: none !important; }}
       body, .stApp, button, input, textarea, select, [role="combobox"], [role="option"] {{
         font-family: 'Poppins', 'Baloo 2', 'Baloo Tamma 2', sans-serif !important;
@@ -1136,6 +1063,12 @@ st.markdown(
         justify-content: center; border: 1px solid #7DD3FC; border-radius: 50%;
         background: linear-gradient(135deg, #38BDF8, #8B5CF6, #EC4899);
         color: #fff; box-shadow: 0 0 20px #8B5CF688; font-size: 1.25rem; font-weight: 800; }}
+      div[data-testid="stPopover"] > button {{
+        width: 44px !important; height: 44px !important; min-width: 44px !important;
+        border-radius: 50% !important; padding: 0 !important;
+        background: linear-gradient(135deg, #38BDF8, #A78BFA, #F472B6) !important;
+        box-shadow: 0 0 16px rgba(56, 189, 248, .35) !important; border: none !important;
+      }}
       .verify-success-banner {{
         margin: 10px 0 18px; padding: 14px 18px; border: 1px solid #10B98188; border-left: 5px solid #10B981;
         border-radius: 16px; background: #10B98118; color: #6EE7B7; text-align: center;
@@ -1266,102 +1199,68 @@ if (
 current_user = st.session_state.get("current_user")
 if current_user:
     with st.container(horizontal=True, horizontal_alignment="right"):
-        with st.popover(f"👤 {current_user['name']}"):
+        with st.popover("👤"):
             st.markdown(
                 f'<span class="profile-avatar">{html.escape(str(current_user.get("name") or "U")[:1].upper())}</span>',
                 unsafe_allow_html=True,
             )
             st.subheader(current_user.get("name") or "Scam Shield User")
-            st.caption(current_user.get("email", ""))
-            st.caption(f"Phone: {current_user.get('phone') or 'Not provided'}")
             role = st.session_state.get("user_role")
-            st.success("🛠️ Developer" if role == "developer" else "✅ Verified")
-
-            dashboard = get_user_dashboard_data(current_user.get("email", ""))
-            scans = dashboard["scans"]
-            activities = dashboard["activities"]
-            if dashboard["error"]:
-                st.warning(f"Cloud profile stats are unavailable: {dashboard['error']}")
-            stat_columns = st.columns(3)
-            stat_columns[0].metric("Total Scans", dashboard["total_scans"])
-            stat_columns[1].metric("Scams Flagged", dashboard["scams_flagged"])
-            stat_columns[2].metric("Total Logins", dashboard["total_logins"])
-
-            st.caption("Recent scans and activity")
-            recent_items = sorted(
-                [
-                    {"created_at": row.get("created_at", ""), "description": (
-                        f"Scan · {row.get('verdict', 'Unknown')} "
-                        f"({row.get('risk_score', 0)}/100)"
-                    )}
-                    for row in scans[:5]
-                ] + [
-                    {"created_at": row.get("created_at", ""), "description": row.get("event_type", "Activity")}
-                    for row in activities[:5]
-                ],
-                key=lambda row: row["created_at"],
-                reverse=True,
-            )[:5]
-            for item in recent_items:
-                st.write(f"{item['created_at']} · {item['description']}")
-            if not recent_items:
-                st.caption("No account activity yet.")
-
             if role == "developer":
-                st.caption("Developer identity is managed by the deployment secrets.")
+                st.caption(f"Developer ID: {current_user.get('email', '')}")
+                st.success("🛠️ Developer")
             else:
-                with st.form("profile-edit-form", clear_on_submit=False):
-                    display_name = st.text_input(
-                        "Edit display name",
-                        value=current_user.get("name", ""),
-                        key="profile-display-name",
+                st.caption(f"Email ID: {current_user.get('email', '')}")
+                st.caption(f"Mobile Number: {current_user.get('phone') or 'Not provided'}")
+                st.success("✅ Verified User")
+
+            stats = get_user_stats(current_user.get("email", ""))
+            st.metric("Total Scans", stats["total_scans"])
+            st.caption("Last 3 scans")
+            if stats["scans"]:
+                for scan in stats["scans"]:
+                    st.write(
+                        f"{scan.get('timestamp', '')} · {scan.get('channel', '')} · "
+                        f"{scan.get('verdict', '')} ({scan.get('risk_score', 0)}/100)"
                     )
-                    profile_submitted = st.form_submit_button("Save profile")
-                if profile_submitted:
-                    try:
-                        client = _authenticated_supabase_client()
-                        response = client.auth.update_user(
-                            {"data": {"full_name": display_name.strip()}}
-                        )
-                        updated_user = _value(response, "user")
-                        if updated_user:
-                            updated_data = _user_from_auth(updated_user)
-                            updated_data["access_token"] = st.session_state.get("supabase_access_token")
-                            updated_data["refresh_token"] = st.session_state.get("supabase_refresh_token")
-                            _set_authenticated_user(updated_data, role)
-                        log_activity(current_user["email"], "profile_updated")
-                        st.success("Display name updated.")
+            else:
+                st.caption("No scans yet.")
+
+            with st.form("profile-edit-form", clear_on_submit=False):
+                display_name = st.text_input(
+                    "Edit display name",
+                    value=current_user.get("name", ""),
+                    key="profile-display-name",
+                )
+                profile_submitted = st.form_submit_button("Save profile")
+            if profile_submitted:
+                if role == "developer":
+                    if display_name.strip():
+                        current_user["name"] = display_name.strip()
+                        st.session_state["current_user"] = current_user
+                        log_activity(current_user.get("email"), "profile_updated")
                         st.rerun()
-                    except Exception as error:
-                        st.error(f"Could not update your profile: {error}")
-                if st.button("Send Password Reset Email", key="password-reset"):
-                    try:
-                        get_supabase_client().auth.reset_password_for_email(
-                            current_user["email"]
-                        )
-                        st.success("Password reset email sent.")
-                    except Exception as error:
-                        st.error(f"Could not send password reset email: {error}")
+                    else:
+                        st.error("Display name cannot be empty.")
+                elif update_user_name(current_user.get("email"), display_name):
+                    current_user["name"] = display_name.strip()
+                    st.session_state["current_user"] = current_user
+                    log_activity(current_user.get("email"), "profile_updated")
+                    st.rerun()
+                else:
+                    st.error("Could not update the display name.")
+
             if st.button("🚪 Log Out", key="logout"):
                 log_activity(current_user.get("email"), "logout")
                 st.session_state["current_user"] = None
                 st.session_state["user_role"] = None
-                st.session_state["supabase_access_token"] = None
-                st.session_state["supabase_refresh_token"] = None
-                st.session_state["auth_step"] = "auth"
-                st.session_state["pending_email"] = ""
+                st.session_state["show_dev_login"] = False
                 st.rerun()
     if st.session_state.get("user_role") == "developer":
         st.markdown(
             '<div class="developer-badge">🛠️ DEVELOPER MODE</div>',
             unsafe_allow_html=True,
         )
-    if st.session_state.get("session_disclaimer"):
-        st.warning(
-            "⚠️ Security Disclaimer: Another active login session for this Email ID was detected and superseded."
-        )
-        st.session_state["session_disclaimer"] = False
-
 st.markdown(
     f"""
     <header class="hero">
@@ -1388,8 +1287,17 @@ step_pills = "".join(
     for step, css_class in zip(t["steps"], step_classes)
 )
 st.markdown(f'<div class="steps-row">{step_pills}</div>', unsafe_allow_html=True)
+st.markdown(
+    """
+    <div class="feature-pills">
+      <span class="feature-pill">🛡️ AI SMS, Link &amp; Call Fraud Detection</span>
+      <span class="feature-pill">🌐 English • हिन्दी • ಕನ್ನಡ</span>
+      <span class="feature-pill">🔒 CSV Audit Log</span>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
-is_developer = st.session_state.get("user_role") == "developer"
 if is_developer:
     tab_message, tab_call, tab_developer = st.tabs(
         [t["message_tab"], t["call_tab"], "🛠️ Developer Console"]
@@ -1488,31 +1396,31 @@ with tab_call:
 
 if is_developer:
     with tab_developer:
-        st.subheader("Live Supabase Database Inspector")
-        admin_data = get_all_admin_data()
-        if admin_data["error"]:
-            st.error(f"Could not load global Supabase data: {admin_data['error']}")
+        st.subheader("CSV Database Inspector")
+        csv_data = get_all_csv_data()
         for title, key in (
+            ("Users", "users"),
             ("Scan history", "scans"),
-            ("User activity logs", "activities"),
+            ("Activity logs", "activities"),
         ):
             st.markdown(f"#### {title}")
-            frame = pd.DataFrame(admin_data[key])
+            frame = pd.DataFrame(csv_data[key])
             if frame.empty:
                 st.caption("No rows are available.")
-                continue
-            query = st.text_input(
-                f"Filter {title.lower()}",
-                key=f"admin-filter-{key}",
-            ).strip().lower()
-            filtered = frame
-            if query:
-                matched_rows = frame.astype(str).apply(
-                    lambda row: row.str.lower().str.contains(query, regex=False).any(),
-                    axis=1,
-                )
-                filtered = frame[matched_rows]
-            st.dataframe(filtered, width="stretch")
+                filtered = frame
+            else:
+                query = st.text_input(
+                    f"Filter {title.lower()}",
+                    key=f"admin-filter-{key}",
+                ).strip().lower()
+                filtered = frame
+                if query:
+                    matched_rows = frame.astype(str).apply(
+                        lambda row: row.str.lower().str.contains(query, regex=False).any(),
+                        axis=1,
+                    )
+                    filtered = frame[matched_rows]
+                st.dataframe(filtered, width="stretch")
             st.download_button(
                 f"Download {title} CSV",
                 filtered.to_csv(index=False).encode("utf-8"),
@@ -1648,8 +1556,8 @@ if is_developer:
                         if st.session_state.get("last-analysis")
                         else None
                     ),
-                    "supabase_configured": bool(
-                        _secret("SUPABASE_URL") and _secret("SUPABASE_KEY")
+                    "csv_data_directory": str(
+                        Path(__file__).resolve().parent / "data"
                     ),
                 }
             )
