@@ -4,23 +4,418 @@ import html
 import json
 import os
 import re
+import secrets
+import subprocess
+import sys
 import tempfile
+import uuid
 from pathlib import Path
 
+import pandas as pd
 import streamlit as st
 
 from shield import calls
 from shield.classifier import MODEL_PATH
+from shield.database import (
+    get_all_admin_data,
+    get_supabase_client,
+    get_user_dashboard_data,
+    log_activity,
+    log_scan,
+)
 from shield.explainer import explain
-from shield.scoring import ADVICE, VERDICT_LABEL, analyze
+from shield.scoring import VERDICT_LABEL, analyze
 
 st.set_page_config(page_title="Scam Message Shield", page_icon="🛡️", layout="centered")
+
+st.session_state.setdefault("current_user", None)
+st.session_state.setdefault("user_role", None)
+st.session_state.setdefault("auth_step", "auth")
+st.session_state.setdefault("pending_email", "")
+st.session_state.setdefault("pending_phone", "")
+st.session_state.setdefault("pending_name", "")
+st.session_state.setdefault("session_disclaimer", False)
+st.session_state.setdefault("debug_output", False)
+st.session_state.setdefault("last-analysis", None)
+
+
+def _secret(name, default=None):
+    try:
+        value = st.secrets.get(name)
+    except Exception:
+        value = None
+    return value or os.getenv(name, default)
+
+
+def _value(obj, name, default=None):
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _user_from_auth(user, session=None):
+    metadata = _value(user, "user_metadata", {}) or {}
+    return {
+        "id": _value(user, "id"),
+        "email": _value(user, "email", ""),
+        "name": metadata.get("full_name") or metadata.get("name") or "",
+        "phone": metadata.get("phone") or "",
+        "is_verified": bool(
+            _value(user, "email_confirmed_at") or _value(user, "confirmed_at")
+        ),
+        "user_metadata": metadata,
+        "access_token": _value(session, "access_token"),
+        "refresh_token": _value(session, "refresh_token"),
+    }
+
+
+def _set_authenticated_user(user, role, access_token=None, refresh_token=None):
+    user = dict(user)
+    access_token = access_token or user.pop("access_token", None)
+    refresh_token = refresh_token or user.pop("refresh_token", None)
+    st.session_state["current_user"] = user
+    st.session_state["user_role"] = role
+    st.session_state["supabase_access_token"] = access_token
+    st.session_state["supabase_refresh_token"] = refresh_token
+
+
+def _authenticated_supabase_client():
+    client = get_supabase_client()
+    access_token = st.session_state.get("supabase_access_token")
+    refresh_token = st.session_state.get("supabase_refresh_token")
+    if access_token and refresh_token:
+        client.auth.set_session(access_token, refresh_token)
+    return client
+
+
+def _render_footer():
+    st.markdown(
+        """
+        <footer class="custom-footer">
+          <span class="footer-brand">Scam Shield • REVA University • 2026-27</span>
+          <span class="footer-icons">
+            <a class="footer-icon-link" href="mailto:ugcet2502536@reva.edu.in" title="Contact Us" aria-label="Contact Us">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="5" width="18" height="14" rx="2"></rect>
+                <path d="m4 7 8 6 8-6"></path>
+              </svg>
+            </a>
+            <a class="footer-icon-link" href="https://github.com/shreeyasuresh/scam-message-shield.git" target="_blank" rel="noopener noreferrer" title="GitHub Repository" aria-label="GitHub Repository">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+                <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55v-2.1c-3.19.69-3.86-1.35-3.86-1.35-.52-1.32-1.28-1.67-1.28-1.67-1.04-.71.08-.7.08-.7 1.15.08 1.75 1.18 1.75 1.18 1.02 1.74 2.67 1.24 3.32.95.1-.74.4-1.24.73-1.53-2.55-.29-5.23-1.28-5.23-5.68 0-1.25.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.04 0 0 .96-.31 3.15 1.18a10.94 10.94 0 0 1 5.72 0c2.19-1.49 3.15-1.18 3.15-1.18.62 1.58.23 2.75.11 3.04.73.81 1.17 1.84 1.17 3.09 0 4.41-2.68 5.39-5.24 5.67.41.36.77 1.05.77 2.12v3.14c0 .3.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"></path>
+              </svg>
+            </a>
+          </span>
+        </footer>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _render_password_autocomplete():
+    st.html(
+        """
+        <div style="height:0;overflow:hidden" aria-hidden="true"></div>
+        <script>
+        (() => {
+          const applyAutocomplete = () => {
+            document.querySelectorAll('input').forEach((input) => {
+              const label = input.getAttribute('aria-label') || '';
+              if (/email/i.test(label)) {
+                input.name = 'email';
+                input.autocomplete = 'username';
+                input.setAttribute('autocomplete', 'username');
+              }
+            });
+            const passwordInputs = Array.from(
+              document.querySelectorAll('input[type="password"]')
+            );
+            passwordInputs.forEach((input) => {
+              input.name = 'password';
+              const wrapper = input.closest('[class*="st-key-"]');
+              const isSignup = wrapper && wrapper.className.includes('signup-password');
+              const value = isSignup ? 'new-password' : 'current-password';
+              input.autocomplete = value;
+              input.setAttribute('autocomplete', value);
+            });
+          };
+          applyAutocomplete();
+          const observer = new MutationObserver(applyAutocomplete);
+          observer.observe(document.body, { childList: true, subtree: true });
+          window.setTimeout(() => observer.disconnect(), 2000);
+        })();
+        </script>
+        """,
+        unsafe_allow_javascript=True,
+    )
+
+
+def _render_auth_landing():
+    left, right = st.columns([1.1, 1], gap="large")
+    with left:
+        st.markdown(
+            """
+            <section class="login-hero">
+              <svg class="hero-sticker" viewBox="0 0 120 120" role="img" aria-label="Scam Message Shield">
+                <defs><linearGradient id="landing-shield" x1="0" x2="1" y1="0" y2="1">
+                  <stop offset="0" stop-color="#38BDF8"/><stop offset=".55" stop-color="#A78BFA"/>
+                  <stop offset="1" stop-color="#F472B6"/>
+                </linearGradient></defs>
+                <path d="M60 7 103 23v31c0 27-18 48-43 60C35 102 17 81 17 54V23z"
+                  fill="url(#landing-shield)" stroke="#E0F2FE" stroke-opacity=".8" stroke-width="4" stroke-linejoin="round"/>
+                <path d="m39 59 14 14 29-31" fill="none" stroke="#fff" stroke-width="9"
+                  stroke-linecap="round" stroke-linejoin="round"/>
+                <circle cx="90" cy="30" r="8" fill="#FF4B6E"/>
+              </svg>
+              <h1 class="hero-title">Scam Message Shield</h1>
+              <p class="hero-tagline">Paste. Check. Stay Safe.</p>
+              <div class="feature-pills">
+                <span class="feature-pill">🛡️ AI SMS, Link &amp; Call Fraud Detection</span>
+                <span class="feature-pill">🌐 English • हिन्दी • ಕನ್ನಡ</span>
+                <span class="feature-pill">🔒 Verified Access &amp; Cloud Audit Log</span>
+              </div>
+            </section>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    with right:
+        with st.container(border=True, key="auth-card"):
+            if st.session_state.get("auth_step") == "verify":
+                st.subheader("📩 Verify Your Email ID")
+                st.write(
+                    f"A verification code was sent to **{st.session_state['pending_email']}**. "
+                    "Enter the code from your inbox to continue."
+                )
+                with st.form("verify-email-form", clear_on_submit=False):
+                    otp = st.text_input("Verification code", max_chars=8, key="verification-otp")
+                    verify_submitted = st.form_submit_button("✅ Verify Email ID", type="primary")
+                if verify_submitted:
+                    try:
+                        client = get_supabase_client()
+                        response = client.auth.verify_otp(
+                            {
+                                "email": st.session_state["pending_email"],
+                                "token": otp.strip(),
+                                "type": "email",
+                            }
+                        )
+                        user = _value(response, "user")
+                        auth_session = _value(response, "session")
+                        if not user or not auth_session:
+                            st.error("The code was rejected or email verification is not complete.")
+                        else:
+                            user_data = _user_from_auth(user, auth_session)
+                            user_data["phone"] = st.session_state.get("pending_phone", "")
+                            user_data["name"] = (
+                                st.session_state.get("pending_name") or user_data["name"]
+                            )
+                            log_activity(user_data["email"], "email_verified")
+                            _set_authenticated_user(user_data, "user")
+                            st.session_state["auth_step"] = "auth"
+                            st.rerun()
+                    except Exception as error:
+                        st.error(f"Email verification failed: {error}")
+                if st.button("🔄 Resend Verification Code", key="resend-signup-otp"):
+                    try:
+                        get_supabase_client().auth.resend(
+                            {
+                                "type": "signup",
+                                "email": st.session_state["pending_email"],
+                            }
+                        )
+                        st.success("A new verification code was sent.")
+                    except Exception as error:
+                        st.error(f"Could not resend the verification code: {error}")
+            else:
+                login_tab, signup_tab, developer_tab = st.tabs(
+                    ["🔑 User Log In", "✨ Create Account", "🛠️ Developer"]
+                )
+                with login_tab:
+                    with st.form("user-login-form", clear_on_submit=False):
+                        email = st.text_input("Email ID", key="login-email")
+                        password = st.text_input(
+                            "Password",
+                            type="password",
+                            key="login-password",
+                        )
+                        login_submitted = st.form_submit_button("🔑 User Log In", type="primary")
+                    if login_submitted:
+                        normalized_email = email.strip().lower()
+                        try:
+                            response = get_supabase_client().auth.sign_in_with_password(
+                                {"email": normalized_email, "password": password}
+                            )
+                            user = _value(response, "user")
+                            auth_session = _value(response, "session")
+                            if not user or not auth_session:
+                                log_activity(normalized_email, "login_failed")
+                                st.error("Email ID or password is incorrect.")
+                            elif not (
+                                _value(user, "email_confirmed_at")
+                                or _value(user, "confirmed_at")
+                            ):
+                                log_activity(normalized_email, "login_failed", "Email not verified")
+                                st.warning("Verify your email address before logging in.")
+                            else:
+                                user_data = _user_from_auth(user, auth_session)
+                                prior_session_id = (
+                                    user_data["user_metadata"].get("active_session_id")
+                                )
+                                new_session_id = uuid.uuid4().hex
+                                if prior_session_id:
+                                    log_activity(
+                                        normalized_email,
+                                        "multi_session_disclaimer",
+                                        "A new login superseded the previous active session.",
+                                    )
+                                    st.session_state["session_disclaimer"] = True
+                                metadata = dict(user_data["user_metadata"])
+                                metadata["active_session_id"] = new_session_id
+                                client = get_supabase_client()
+                                client.auth.set_session(
+                                    user_data["access_token"],
+                                    user_data["refresh_token"],
+                                )
+                                client.auth.update_user({"data": metadata})
+                                log_activity(normalized_email, "login_success")
+                                _set_authenticated_user(user_data, "user")
+                                st.rerun()
+                        except Exception as error:
+                            log_activity(normalized_email, "login_failed", str(error)[:200])
+                            st.error(f"Could not log in: {error}")
+
+                with signup_tab:
+                    with st.form("create-account-form", clear_on_submit=False):
+                        full_name = st.text_input("Full Name", key="signup-name")
+                        signup_email = st.text_input("Email ID", key="signup-email")
+                        phone = st.text_input("Mobile Number", key="signup-phone")
+                        signup_password = st.text_input(
+                            "Password (minimum 6 characters)",
+                            type="password",
+                            key="signup-password",
+                        )
+                        signup_submitted = st.form_submit_button(
+                            "✨ Create Account",
+                            type="primary",
+                        )
+                    if signup_submitted:
+                        normalized_email = signup_email.strip().lower()
+                        log_activity(normalized_email, "signup_attempt")
+                        if (
+                            not full_name.strip()
+                            or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", normalized_email)
+                            or len(signup_password) < 6
+                        ):
+                            st.error("Enter your name, a valid email address, and a password of at least 6 characters.")
+                        else:
+                            try:
+                                response = get_supabase_client().auth.sign_up(
+                                    {
+                                        "email": normalized_email,
+                                        "password": signup_password,
+                                        "options": {
+                                            "data": {
+                                                "full_name": full_name.strip(),
+                                                "phone": phone.strip(),
+                                            }
+                                        },
+                                    }
+                                )
+                                user = _value(response, "user")
+                                identities = _value(user, "identities")
+                                if user and identities is not None and len(identities) == 0:
+                                    log_activity(
+                                        normalized_email,
+                                        "duplicate_account_disclaimer",
+                                        phone.strip(),
+                                    )
+                                    st.error(
+                                        "⚠️ Duplicate Account Disclaimer: This Email ID is already registered "
+                                        "(even with a different mobile number). Please use User Log In."
+                                    )
+                                elif not user:
+                                    st.error("Account creation did not return a user. Please try again.")
+                                else:
+                                    log_activity(normalized_email, "signup_success")
+                                    st.session_state["auth_step"] = "verify"
+                                    st.session_state["pending_email"] = normalized_email
+                                    st.session_state["pending_phone"] = phone.strip()
+                                    st.session_state["pending_name"] = full_name.strip()
+                                    st.rerun()
+                            except Exception as error:
+                                error_text = str(error)
+                                if any(
+                                    marker in error_text.lower()
+                                    for marker in ("already registered", "already exists", "duplicate")
+                                ):
+                                    log_activity(
+                                        normalized_email,
+                                        "duplicate_account_disclaimer",
+                                        phone.strip(),
+                                    )
+                                    st.error(
+                                        "⚠️ Duplicate Account Disclaimer: This Email ID is already registered "
+                                        "(even with a different mobile number). Please use User Log In."
+                                    )
+                                else:
+                                    st.error(f"Could not create account: {error}")
+
+                with developer_tab:
+                    with st.form("developer-login-form", clear_on_submit=False):
+                        developer_email = st.text_input("Developer Email", key="developer-email")
+                        developer_password = st.text_input(
+                            "Developer Password",
+                            type="password",
+                            key="developer-password",
+                        )
+                        developer_submitted = st.form_submit_button(
+                            "🛠️ Developer Log In",
+                            type="primary",
+                        )
+                    if developer_submitted:
+                        expected_email = _secret("DEV_EMAIL", "admin@scamshield.dev")
+                        expected_password = _secret("DEV_PASSWORD", "DevShield@2026")
+                        if (
+                            secrets.compare_digest(
+                                developer_email.strip().lower(),
+                                str(expected_email).strip().lower(),
+                            )
+                            and secrets.compare_digest(developer_password, str(expected_password))
+                        ):
+                            log_activity(developer_email.strip().lower(), "developer_login")
+                            _set_authenticated_user(
+                                {
+                                    "id": "developer",
+                                    "email": developer_email.strip().lower(),
+                                    "name": "Developer",
+                                    "phone": "",
+                                    "is_verified": True,
+                                    "user_metadata": {},
+                                },
+                                "developer",
+                            )
+                            st.rerun()
+                        else:
+                            log_activity(
+                                developer_email.strip().lower(),
+                                "login_failed",
+                                "Developer login rejected",
+                            )
+                            st.error("Developer email or password is incorrect.")
+
+                st.caption(
+                    "Your account is protected by email verification. Scam detections are informational "
+                    "and can be wrong; verify important requests through official channels."
+                )
+                _render_password_autocomplete()
+
+    _render_footer()
+    st.stop()
 
 if not MODEL_PATH.exists():
     with st.spinner("Preparing the message checker..."):
         import subprocess
-        import sys
-
         subprocess.run([sys.executable, "train.py"], check=True)
 
 LANGS = {"English": "en", "हिन्दी": "hi", "ಕನ್ನಡ": "kn"}
@@ -375,7 +770,7 @@ def _warning_text(result, lang):
     }[lang]
 
 
-def _action_component(speech_text, warning_text, lang, t):
+def _legacy_action_component(speech_text, warning_text, lang, t):
     voice_lang = {"en": "en-IN", "hi": "hi-IN", "kn": "kn-IN"}[lang]
     payload = json.dumps(speech_text, ensure_ascii=False)
     payload = payload.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
@@ -510,6 +905,67 @@ def _action_component(speech_text, warning_text, lang, t):
     )
 
 
+def _action_component(speech_text, warning_text, lang, t):
+    current_user = st.session_state.get("current_user") or {}
+    email = current_user.get("email", "")
+    action_key = str(abs(hash(warning_text)))
+    listen_column, warn_column = st.columns(2)
+    if listen_column.button(t["listen"], key=f"listen-{action_key}"):
+        log_activity(email, "listen_clicked")
+        speech_payload = json.dumps(speech_text, ensure_ascii=False)
+        speech_payload = (
+            speech_payload.replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("&", "\\u0026")
+        )
+        voice_lang = {"en": "en-IN", "hi": "hi-IN", "kn": "kn-IN"}[lang]
+        st.html(
+            f"""
+            <script>
+            (() => {{
+              const synth = window.speechSynthesis;
+              if (!synth || typeof SpeechSynthesisUtterance === "undefined") return;
+              const text = {speech_payload};
+              const language = {json.dumps(voice_lang)};
+              let spoken = false;
+              const speak = () => {{
+                if (spoken) return;
+                spoken = true;
+                const voices = synth.getVoices();
+                const prefix = language.split("-")[0].toLowerCase();
+                const voice = voices.find(item =>
+                  (item.lang || "").toLowerCase().startsWith(prefix)
+                ) || voices.find(item => {{
+                  const locale = (item.lang || "").toLowerCase();
+                  return locale.startsWith("en-in") || locale.startsWith("en-us");
+                }}) || voices[0];
+                const utterance = new SpeechSynthesisUtterance(text);
+                if (voice) utterance.voice = voice;
+                utterance.lang = language;
+                synth.cancel();
+                synth.speak(utterance);
+              }};
+              if (synth.getVoices().length) {{
+                speak();
+              }} else {{
+                const onVoicesChanged = () => {{
+                  synth.removeEventListener("voiceschanged", onVoicesChanged);
+                  speak();
+                }};
+                synth.addEventListener("voiceschanged", onVoicesChanged);
+                window.setTimeout(speak, 1200);
+              }}
+            }})();
+            </script>
+            """,
+            unsafe_allow_javascript=True,
+        )
+    if warn_column.button(t["warn_family"], key=f"warn-family-{action_key}"):
+        log_activity(email, "warn_family_clicked")
+        st.info("The warning for your family is ready in the code block below.")
+    st.code(warning_text, language=None)
+
+
 def _render_result(text, result, lang, t):
     verdict_words = {
         "safe": t["safe_word"],
@@ -599,21 +1055,24 @@ def _render_result(text, result, lang, t):
         st.markdown(f'<div class="message-xray">{_highlight_message(text, result)}</div>', unsafe_allow_html=True)
 
 
-if "big_text_mode" not in st.session_state:
-    st.session_state["big_text_mode"] = False
-
 has_key = bool(os.environ.get("ANTHROPIC_API_KEY"))
-with st.sidebar:
-    language_name = st.radio("Language", list(LANGS))
-    use_llm = st.toggle(
-        UI[LANGS[language_name]]["ai_toggle"],
-        disabled=not has_key,
-        key="use-llm",
-    )
-    if not has_key:
-        st.caption(UI[LANGS[language_name]]["ai_missing"])
-    big_text_mode = st.toggle(UI[LANGS[language_name]]["big_text"], key="big_text_mode")
-
+language_name = "English"
+use_llm = False
+big_text_mode = False
+if st.session_state.get("current_user"):
+    with st.sidebar:
+        language_name = st.radio("Language", list(LANGS), key="language")
+        use_llm = st.toggle(
+            UI[LANGS[language_name]]["ai_toggle"],
+            disabled=not has_key,
+            key="use-llm",
+        )
+        if not has_key:
+            st.caption(UI[LANGS[language_name]]["ai_missing"])
+        big_text_mode = st.toggle(
+            UI[LANGS[language_name]]["big_text"],
+            key="big_text_mode",
+        )
 lang = LANGS[language_name]
 t = UI[lang]
 
@@ -628,7 +1087,7 @@ st.markdown(
         --line: rgba(148, 163, 184, .18);
         --coral: #FF4B6E;
       }}
-      .block-container {{ padding-top: 4.5rem !important; max-width: 900px !important; }}
+      .block-container {{ padding-top: 4.2rem !important; max-width: 1100px !important; }}
       a.header-anchor {{ display: none !important; }}
       body, .stApp, button, input, textarea, select, [role="combobox"], [role="option"] {{
         font-family: 'Poppins', 'Baloo 2', 'Baloo Tamma 2', sans-serif !important;
@@ -659,6 +1118,29 @@ st.markdown(
       .step-one {{ color: #7DD3FC; border-color: #38BDF866; background: #38BDF814; box-shadow: 0 0 16px #38BDF822; }}
       .step-two {{ color: #C4B5FD; border-color: #A78BFA66; background: #A78BFA14; box-shadow: 0 0 16px #A78BFA22; }}
       .step-three {{ color: #6EE7B7; border-color: #10B98166; background: #10B98114; box-shadow: 0 0 16px #10B98122; }}
+      .st-key-auth-card {{
+        margin: 0 auto 24px; padding: 32px 28px; border: 1px solid rgba(167, 139, 250, .35);
+        border-radius: 24px; background: rgba(19, 26, 42, .92);
+        box-shadow: 0 16px 48px rgba(0, 0, 0, .6), 0 0 28px #38BDF822;
+      }}
+      .login-hero {{ padding: 32px 12px; text-align: center; }}
+      .login-hero .hero-sticker {{ width: 120px; height: 120px; }}
+      .feature-pills {{ display: flex; flex-direction: column; align-items: center; gap: 12px; margin-top: 26px; }}
+      .feature-pill {{ padding: 10px 16px; border: 1px solid #A78BFA66; border-radius: 999px;
+        background: linear-gradient(110deg, #38BDF814, #A78BFA18, #F472B614);
+        color: #DCE7F5; box-shadow: 0 0 18px #A78BFA18; }}
+      .developer-badge {{ display: inline-block; padding: 8px 14px; border: 1px solid #38BDF899;
+        border-radius: 999px; background: linear-gradient(100deg, #38BDF822, #A78BFA22, #F472B622);
+        color: #BAE6FD; box-shadow: 0 0 20px #38BDF833; font-weight: 700; }}
+      .profile-avatar {{ display: inline-flex; width: 48px; height: 48px; align-items: center;
+        justify-content: center; border: 1px solid #7DD3FC; border-radius: 50%;
+        background: linear-gradient(135deg, #38BDF8, #8B5CF6, #EC4899);
+        color: #fff; box-shadow: 0 0 20px #8B5CF688; font-size: 1.25rem; font-weight: 800; }}
+      .verify-success-banner {{
+        margin: 10px 0 18px; padding: 14px 18px; border: 1px solid #10B98188; border-left: 5px solid #10B981;
+        border-radius: 16px; background: #10B98118; color: #6EE7B7; text-align: center;
+        box-shadow: 0 0 26px #10B98133; font-weight: 600;
+      }}
       .st-key-message-card, .st-key-call-card {{
         padding: 20px 22px; border: 1px solid rgba(148, 163, 184, .18); border-radius: 20px;
         background: rgba(19, 26, 42, .85); box-shadow: 0 18px 48px #02061766, inset 0 1px #ffffff08;
@@ -767,6 +1249,119 @@ if big_text_mode:
         unsafe_allow_html=True,
     )
 
+if (
+    not st.session_state.get("current_user")
+    or st.session_state.get("user_role") not in {"user", "developer"}
+):
+    st.markdown(
+        '<style>[data-testid="stSidebar"] { display: none !important; }</style>',
+        unsafe_allow_html=True,
+    )
+    st.session_state["current_user"] = None
+    st.session_state["user_role"] = None
+    _render_auth_landing()
+    _render_footer()
+    st.stop()
+
+current_user = st.session_state.get("current_user")
+if current_user:
+    with st.container(horizontal=True, horizontal_alignment="right"):
+        with st.popover(f"👤 {current_user['name']}"):
+            st.markdown(
+                f'<span class="profile-avatar">{html.escape(str(current_user.get("name") or "U")[:1].upper())}</span>',
+                unsafe_allow_html=True,
+            )
+            st.subheader(current_user.get("name") or "Scam Shield User")
+            st.caption(current_user.get("email", ""))
+            st.caption(f"Phone: {current_user.get('phone') or 'Not provided'}")
+            role = st.session_state.get("user_role")
+            st.success("🛠️ Developer" if role == "developer" else "✅ Verified")
+
+            dashboard = get_user_dashboard_data(current_user.get("email", ""))
+            scans = dashboard["scans"]
+            activities = dashboard["activities"]
+            if dashboard["error"]:
+                st.warning(f"Cloud profile stats are unavailable: {dashboard['error']}")
+            stat_columns = st.columns(3)
+            stat_columns[0].metric("Total Scans", dashboard["total_scans"])
+            stat_columns[1].metric("Scams Flagged", dashboard["scams_flagged"])
+            stat_columns[2].metric("Total Logins", dashboard["total_logins"])
+
+            st.caption("Recent scans and activity")
+            recent_items = sorted(
+                [
+                    {"created_at": row.get("created_at", ""), "description": (
+                        f"Scan · {row.get('verdict', 'Unknown')} "
+                        f"({row.get('risk_score', 0)}/100)"
+                    )}
+                    for row in scans[:5]
+                ] + [
+                    {"created_at": row.get("created_at", ""), "description": row.get("event_type", "Activity")}
+                    for row in activities[:5]
+                ],
+                key=lambda row: row["created_at"],
+                reverse=True,
+            )[:5]
+            for item in recent_items:
+                st.write(f"{item['created_at']} · {item['description']}")
+            if not recent_items:
+                st.caption("No account activity yet.")
+
+            if role == "developer":
+                st.caption("Developer identity is managed by the deployment secrets.")
+            else:
+                with st.form("profile-edit-form", clear_on_submit=False):
+                    display_name = st.text_input(
+                        "Edit display name",
+                        value=current_user.get("name", ""),
+                        key="profile-display-name",
+                    )
+                    profile_submitted = st.form_submit_button("Save profile")
+                if profile_submitted:
+                    try:
+                        client = _authenticated_supabase_client()
+                        response = client.auth.update_user(
+                            {"data": {"full_name": display_name.strip()}}
+                        )
+                        updated_user = _value(response, "user")
+                        if updated_user:
+                            updated_data = _user_from_auth(updated_user)
+                            updated_data["access_token"] = st.session_state.get("supabase_access_token")
+                            updated_data["refresh_token"] = st.session_state.get("supabase_refresh_token")
+                            _set_authenticated_user(updated_data, role)
+                        log_activity(current_user["email"], "profile_updated")
+                        st.success("Display name updated.")
+                        st.rerun()
+                    except Exception as error:
+                        st.error(f"Could not update your profile: {error}")
+                if st.button("Send Password Reset Email", key="password-reset"):
+                    try:
+                        get_supabase_client().auth.reset_password_for_email(
+                            current_user["email"]
+                        )
+                        st.success("Password reset email sent.")
+                    except Exception as error:
+                        st.error(f"Could not send password reset email: {error}")
+            if st.button("🚪 Log Out", key="logout"):
+                log_activity(current_user.get("email"), "logout")
+                st.session_state["current_user"] = None
+                st.session_state["user_role"] = None
+                st.session_state["supabase_access_token"] = None
+                st.session_state["supabase_refresh_token"] = None
+                st.session_state["auth_step"] = "auth"
+                st.session_state["pending_email"] = ""
+                st.rerun()
+    if st.session_state.get("user_role") == "developer":
+        st.markdown(
+            '<div class="developer-badge">🛠️ DEVELOPER MODE</div>',
+            unsafe_allow_html=True,
+        )
+    if st.session_state.get("session_disclaimer"):
+        st.warning(
+            "⚠️ Security Disclaimer: Another active login session for this Email ID was detected and superseded."
+        )
+        st.session_state["session_disclaimer"] = False
+
 st.markdown(
     f"""
     <header class="hero">
@@ -794,7 +1389,13 @@ step_pills = "".join(
 )
 st.markdown(f'<div class="steps-row">{step_pills}</div>', unsafe_allow_html=True)
 
-tab_message, tab_call = st.tabs([t["message_tab"], t["call_tab"]])
+is_developer = st.session_state.get("user_role") == "developer"
+if is_developer:
+    tab_message, tab_call, tab_developer = st.tabs(
+        [t["message_tab"], t["call_tab"], "🛠️ Developer Console"]
+    )
+else:
+    tab_message, tab_call = st.tabs([t["message_tab"], t["call_tab"]])
 samples = load_samples()
 
 example_options = [
@@ -802,14 +1403,15 @@ example_options = [
     ("💰 Fake Loan", _sample_containing(samples, "scam", "processing fee")),
     ("🎁 Lottery Trap", _sample_containing(samples, "scam", "WhatsApp Lottery")),
     ("📦 Fake India Post", _sample_containing(samples, "scam", "India Post: Your parcel")),
-    ("⚡ Power Disconnection", _sample_containing(samples, "scam", "electricity power will be disconnected")),
-    ("💼 Fake YouTube Job", _sample_containing(samples, "scam", "Earn Rs 3,000 to Rs 8,000 daily")),
-    ("💳 Reward Points Expiring", _sample_containing(samples, "scam", "14,850 Reward Points")),
-    ("🪪 Fake PAN / Aadhaar", _sample_containing(samples, "scam", "PAN Card will be deactivated")),
-    ("👮 Fake Parcel Seizure", _sample_containing(samples, "scam", "Mumbai Narcotics Dept")),
-    ("🏥 Fake Health Scheme", _sample_containing(samples, "scam", "PM Jan Arogya Yojana")),
-    ("📲 Screen-Share Support", _sample_containing(samples, "scam", "QuickSupport / AnyDesk app")),
-    ("✅ Real UPI Received", _sample_containing(samples, "safe", "Rs 1,250.00 credited to your A/c")),
+    ("⚡ Fake Electricity Disconnect", _sample_containing(samples, "scam", "electricity power will be disconnected")),
+    ("💼 Fake YouTube WFH Job", _sample_containing(samples, "scam", "Earn Rs 3,000 to Rs 8,000 daily")),
+    ("💳 HDFC Points Expiring", _sample_containing(samples, "scam", "14,850 Reward Points")),
+    ("🪪 Fake PAN/Aadhaar KYC", _sample_containing(samples, "scam", "PAN Card will be deactivated")),
+    ("👮 Fake Mumbai Customs/Police", _sample_containing(samples, "scam", "Mumbai Narcotics Dept")),
+    ("🏥 PM Health Scheme", _sample_containing(samples, "scam", "PM Jan Arogya Yojana")),
+    ("📲 WhatsApp AnyDesk", _sample_containing(samples, "scam", "QuickSupport / AnyDesk app")),
+    ("✅ Real UPI Credit", _sample_containing(samples, "safe", "Rs 1,250.00 credited to your A/c")),
+    ("🚆 Real IRCTC PNR", _sample_containing(samples, "safe", "PNR 2345678901")),
 ]
 
 with tab_message:
@@ -828,6 +1430,16 @@ with tab_message:
                 result = analyze(message)
                 st.session_state["message-analysis"] = {"text": message, "result": result}
                 st.session_state["last-analysis"] = {"text": message, "result": result}
+                current_user = st.session_state.get("current_user")
+                log_scan(
+                    current_user["email"],
+                    "SMS/Link",
+                    message,
+                    result.verdict,
+                    result.risk,
+                    ["risk_warning"] if result.verdict != "safe" else [],
+                    lang,
+                )
             else:
                 st.caption(t["empty"])
     saved = st.session_state.get("message-analysis")
@@ -858,33 +1470,189 @@ with tab_call:
                 result = analyze(transcript)
                 st.session_state["call-analysis"] = {"text": transcript, "result": result}
                 st.session_state["last-analysis"] = {"text": transcript, "result": result}
+                current_user = st.session_state.get("current_user")
+                log_scan(
+                    current_user["email"],
+                    "Call",
+                    transcript,
+                    result.verdict,
+                    result.risk,
+                    ["risk_warning"] if result.verdict != "safe" else [],
+                    lang,
+                )
             else:
                 st.caption(t["empty"])
     saved_call = st.session_state.get("call-analysis")
     if saved_call:
         _render_result(saved_call["text"], saved_call["result"], lang, t)
 
-with st.expander("⚙️ Under the Hood (For Judges)", on_change="rerun") as under_hood:
-    if under_hood.open:
-        metrics_path = Path("models/metrics.json")
+if is_developer:
+    with tab_developer:
+        st.subheader("Live Supabase Database Inspector")
+        admin_data = get_all_admin_data()
+        if admin_data["error"]:
+            st.error(f"Could not load global Supabase data: {admin_data['error']}")
+        for title, key in (
+            ("Scan history", "scans"),
+            ("User activity logs", "activities"),
+        ):
+            st.markdown(f"#### {title}")
+            frame = pd.DataFrame(admin_data[key])
+            if frame.empty:
+                st.caption("No rows are available.")
+                continue
+            query = st.text_input(
+                f"Filter {title.lower()}",
+                key=f"admin-filter-{key}",
+            ).strip().lower()
+            filtered = frame
+            if query:
+                matched_rows = frame.astype(str).apply(
+                    lambda row: row.str.lower().str.contains(query, regex=False).any(),
+                    axis=1,
+                )
+                filtered = frame[matched_rows]
+            st.dataframe(filtered, width="stretch")
+            st.download_button(
+                f"Download {title} CSV",
+                filtered.to_csv(index=False).encode("utf-8"),
+                file_name=f"{key}.csv",
+                mime="text/csv",
+                key=f"download-{key}",
+            )
+
+        st.divider()
+        st.subheader("Live Scam Example Manager")
+        examples_path = Path(__file__).resolve().parent / "tests" / "demo_messages.csv"
+        with examples_path.open(encoding="utf-8", newline="") as examples_file:
+            example_rows = list(csv.DictReader(examples_file))
+        editable_examples = pd.DataFrame(
+            example_rows,
+            columns=["text", "expected", "note"],
+        )
+        changed_examples = st.data_editor(
+            editable_examples,
+            num_rows="dynamic",
+            width="stretch",
+            key="developer-examples-editor",
+        )
+        if st.button("Save message examples", key="save-examples"):
+            required_columns = {"text", "expected", "note"}
+            if not required_columns.issubset(changed_examples.columns):
+                st.error("Message examples must include text, expected, and note columns.")
+            else:
+                invalid_labels = [
+                    row for row in changed_examples.fillna("").to_dict("records")
+                    if row["expected"] not in {"scam", "suspicious", "safe"}
+                ]
+                if invalid_labels:
+                    st.error("Expected labels must be scam, suspicious, or safe.")
+                else:
+                    with examples_path.open("w", encoding="utf-8", newline="") as examples_file:
+                        writer = csv.DictWriter(
+                            examples_file,
+                            fieldnames=["text", "expected", "note"],
+                        )
+                        writer.writeheader()
+                        writer.writerows(changed_examples.fillna("").to_dict("records"))
+                    load_samples.clear()
+                    st.success("Demo messages saved.")
+
+        with st.form("add-scam-example", clear_on_submit=True):
+            new_example_text = st.text_area("New message example")
+            new_example_verdict = st.selectbox(
+                "Expected verdict",
+                ["scam", "suspicious", "safe"],
+            )
+            new_example_note = st.text_input("Notes")
+            add_example = st.form_submit_button("Add example")
+        if add_example:
+            if not new_example_text.strip():
+                st.error("Enter a message before adding an example.")
+            else:
+                with examples_path.open("a", encoding="utf-8", newline="") as examples_file:
+                    csv.writer(examples_file).writerow(
+                        [new_example_text.strip(), new_example_verdict, new_example_note.strip()]
+                    )
+                load_samples.clear()
+                st.success("Example added to tests/demo_messages.csv.")
+
+        st.divider()
+        st.subheader("Model & Rule Debugger")
+        metrics_path = Path(__file__).resolve().parent / "models" / "metrics.json"
         if metrics_path.exists():
             with metrics_path.open(encoding="utf-8") as metrics_file:
-                st.caption(t["metrics"])
                 st.json(json.load(metrics_file))
         else:
-            st.caption(t["metrics_missing"])
-
+            st.warning("Model metrics file is unavailable.")
         last_analysis = st.session_state.get("last-analysis")
         if last_analysis:
-            current_result = last_analysis["result"]
-            st.caption(t["score_details"])
-            st.write(f'{t["ml_score"]}: {current_result.ml_score}%')
-            st.write(f'{t["rule_score"]}: {current_result.rule_score}/100')
-            st.write(f'{t["link_score"]}: {current_result.link_score}/100')
-            st.caption("Final risk blends message patterns, red-flag rules, and link checks, with safety floors for critical threats.")
-            explanation, source = explain(last_analysis["text"], current_result, lang, use_llm)
+            from shield import classifier, links, rules
+
+            last_text = last_analysis["text"]
+            last_result = last_analysis["result"]
+            st.write(
+                {
+                    "raw_ml_probability": classifier.predict_proba(last_text),
+                    "rule_analysis": rules.analyze_rules(last_text),
+                    "url_heuristics": links.analyze_links(last_text),
+                    "verdict": last_result.verdict,
+                    "risk_score": last_result.risk,
+                }
+            )
+            explanation, source = explain(last_text, last_result, lang, use_llm)
             st.caption("Claude AI" if source == "claude" else "Offline rules")
             st.write(explanation)
+        else:
+            st.caption("Run a scan to inspect its model and rule details.")
+
+        st.divider()
+        st.subheader("System Controls")
+        st.toggle("Show detailed debug output", key="debug_output")
+        st.caption(
+            f"Classifier model: {'available' if MODEL_PATH.exists() else 'missing'}"
+        )
+        if st.button("Reload model status", key="reload-model-status"):
+            try:
+                from shield.classifier import load_model
+
+                load_model()
+                st.success("Classifier loaded successfully.")
+            except Exception as error:
+                st.error(f"Classifier could not be loaded: {error}")
+        if st.button("Retrain classifier", key="retrain-classifier"):
+            try:
+                with st.spinner("Training the classifier…"):
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            str(Path(__file__).resolve().parent / "train.py"),
+                        ],
+                        check=True,
+                        cwd=Path(__file__).resolve().parent,
+                    )
+                    from shield import classifier
+
+                    classifier._model = None
+                    classifier.load_model()
+                st.success("Classifier retrained successfully.")
+            except subprocess.CalledProcessError as error:
+                st.error(f"Classifier training failed with exit code {error.returncode}.")
+
+        if st.session_state.get("debug_output"):
+            st.json(
+                {
+                    "role": st.session_state.get("user_role"),
+                    "last_scan": (
+                        st.session_state.get("last-analysis", {}).get("result").__dict__
+                        if st.session_state.get("last-analysis")
+                        else None
+                    ),
+                    "supabase_configured": bool(
+                        _secret("SUPABASE_URL") and _secret("SUPABASE_KEY")
+                    ),
+                }
+            )
 
 st.markdown(
     """

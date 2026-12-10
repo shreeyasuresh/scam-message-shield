@@ -3,7 +3,11 @@ __pycache__/
 *.pyc
 *.zip
 .DS_Store
+scam_shield.db
+.streamlit/secrets.toml
 
 venv/
 __pycache__/
 *.pyc
+
+data/*.csv
