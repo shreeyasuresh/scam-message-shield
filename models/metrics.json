@@ -1,0 +1,7 @@
+{
+  "overall_accuracy": 0.9850483729111698,
+  "uci_accuracy": 0.9901345291479821,
+  "uci_n_test": 1115,
+  "indian_accuracy": 0.7272727272727273,
+  "indian_n_test": 22
+}

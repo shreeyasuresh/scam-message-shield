@@ -1,0 +1,13 @@
+text,expected,note
+"Dear user, your Aadhaar-linked bank account is on hold. Click https://uidai-kyc-support.club to reactivate within 2 hours.",scam,KYC + lookalike
+"Get Rs 2 lakh loan today with zero documents. Send Rs 1,800 insurance charge to 9012345678 and receive money.",scam,Loan fee
+"Congratulations! You are the winner of Rs 10 lakh Tata Lucky Draw. Send your bank account number to claim.",scam,Lottery
+"Hello, this is customer care. Please install QuickSupport app so I can fix your payment issue and refund Rs 5,000.",scam,Remote app
+"CBI notice: a case is registered against your SIM. Join video call now or you will be arrested.",scam,Digital arrest
+"Your Amazon Prime has expired. Pay Rs 1 now at http://amzn-prime-renew.top to continue and avoid charges.",scam,Fake renewal
+"Rs 4,500 debited from A/c XX7788 at Reliance Fresh on 08-Dec. Avl bal Rs 20,155. Not you? Call 1800 111 109.",safe,Debit alert
+"Your SBI Life premium of Rs 6,000 is due on 18-Dec. Pay on the official SBI Life app.",safe,Premium reminder
+"Your OTP is 874512 for logging in to PhonePe. Do not share it with anyone.",safe,OTP
+"Hi bro, reached home. Will call you in the morning.",safe,Chat
+"Your Domino's order is on the way. Track it in the Domino's app.",safe,Food
+"Please visit https://bit.ly/3abcXYZ to see the photos from the trip.",suspicious,Shortened link
