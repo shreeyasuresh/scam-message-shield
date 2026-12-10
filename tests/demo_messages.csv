@@ -17,3 +17,12 @@ text,expected,note
 "Rs 2,000 received from Ankit via UPI on 07-Dec. Ref no 98234512.",safe,UPI credit
 "SBI: Your KYC has been updated successfully. Thank you.",safe,Genuine KYC confirmation
 "Your IRCTC ticket is booked. PNR 2345678901. Have a safe journey.",safe,Ticket
+"India Post: Your parcel could not be delivered due to incomplete address. Update details within 12 hrs at http://indiapost-track-in.xyz or parcel will return.",scam,Fake India Post courier hold
+"Dear Consumer, your electricity power will be disconnected tonight at 9:30 PM because previous month bill was not updated. Immediately call 9830124567.",scam,Electricity disconnection threat
+"HR Team: Earn Rs 3,000 to Rs 8,000 daily from home just by liking YouTube videos! No experience needed. Message on WhatsApp: https://wa.me/919876543210",scam,Fake YouTube work-from-home job
+"HDFC Alert: Your 14,850 Reward Points worth Rs 7,425 expire tonight! Redeem cash directly to bank account now: http://hdfc-points-redeem.co",scam,Credit card reward points bait
+"ALERT: Your PAN Card will be deactivated today as Aadhaar linking is incomplete. Complete e-KYC immediately to avoid Rs 10,000 penalty: http://pan-aadhaar-kyc.in",scam,Fake PAN Aadhaar suspension
+"Mumbai Narcotics Dept: A FedEx parcel in your name containing illegal items was seized. Press 1 or call 8899001122 immediately to avoid arrest warrant.",scam,Fake police customs parcel seizure
+"PM Jan Arogya Yojana: Rs 50,000 health subsidy approved for your family. Pay Rs 499 registration fee at http://pm-scheme-claim.xyz to activate card.",scam,Fake health pension scheme
+"Your UPI account is temporarily frozen due to suspicious login. Install QuickSupport / AnyDesk app and share 9-digit code with our agent on 9012345678 to unlock.",scam,Fake WhatsApp screen-share support
+"Rs 1,250.00 credited to your A/c XX1234 via UPI on 10-Dec-2026. UPI Ref No: 982345120001.",safe,Real UPI payment received

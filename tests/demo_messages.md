@@ -20,5 +20,14 @@
 | 16 | Rs 2,000 received from Ankit via UPI on 07-Dec. Ref no 98234512. | safe | safe | 18 | yes |
 | 17 | SBI: Your KYC has been updated successfully. Thank you. | safe | safe | 21 | yes |
 | 18 | Your IRCTC ticket is booked. PNR 2345678901. Have a safe journey. | safe | safe | 16 | yes |
+| 19 | India Post: Your parcel could not be delivered due to incomplete addre... | scam | scam | 90 | yes |
+| 20 | Dear Consumer, your electricity power will be disconnected tonight at ... | scam | scam | 65 | yes |
+| 21 | HR Team: Earn Rs 3,000 to Rs 8,000 daily from home just by liking YouT... | scam | scam | 65 | yes |
+| 22 | HDFC Alert: Your 14,850 Reward Points worth Rs 7,425 expire tonight! R... | scam | scam | 68 | yes |
+| 23 | ALERT: Your PAN Card will be deactivated today as Aadhaar linking is i... | scam | scam | 65 | yes |
+| 24 | Mumbai Narcotics Dept: A FedEx parcel in your name containing illegal ... | scam | scam | 82 | yes |
+| 25 | PM Jan Arogya Yojana: Rs 50,000 health subsidy approved for your famil... | scam | scam | 67 | yes |
+| 26 | Your UPI account is temporarily frozen due to suspicious login. Instal... | scam | scam | 66 | yes |
+| 27 | Rs 1,250.00 credited to your A/c XX1234 via UPI on 10-Dec-2026. UPI Re... | safe | safe | 23 | yes |
 
-3-class accuracy: 18/18 (100%). Binary (safe vs not-safe): 18/18 (100%).
+3-class accuracy: 27/27 (100%). Binary (safe vs not-safe): 27/27 (100%).
